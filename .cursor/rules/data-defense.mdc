@@ -1,0 +1,190 @@
+---
+description: 数据防御规则 — 防止数据污染、确保分析准确性。适用于所有涉及外部API、数据计算、测试数据生成、数据可视化展示的任务。
+---
+
+# Data Defense Rules
+
+> 灵感来源: [Andrej Karpathy's LLM coding pitfalls](https://x.com/karpathy/status/2015883857489522876)
+>
+> 这是数据处理纪律的唯一准则。
+
+---
+
+## 问题根源（真实案例）
+
+1. **隐含假设** — "用 `random.uniform()` 生成演示数据" 但没有标记为 test
+2. **静默失败** — API 失败时用 `price = 0` 降级，用户毫不知情
+3. **零值被接受** — `basis = 0` 被接受了数月，因为没人检查它本应非零
+4. **测试与真实混合** — 测试信号和真实信号存在同一历史中，无法区分
+
+---
+
+## 四大原则
+
+| 原则 | 解决什么问题 |
+|------|------------|
+| **Source Before Touch** | 任何数据字段在被使用前必须有声明的来源 |
+| **Validate Before Assume** | 使用数据前检查合理性，不要假设"差不多就行" |
+| **Isolate Test Data** | 测试数据必须与真实数据物理隔离 |
+| **Verify Calculated Results** | 每个计算结果必须经过合理性验证 |
+
+---
+
+## 1. Source Before Touch
+
+**在声明来源之前，不要触碰任何数据字段。**
+
+### source 枚举定义
+
+| Source | 含义 | 到达用户条件 |
+|--------|------|-------------|
+| `live` | 实时从外部 API | ✅ 直接允许 |
+| `calculated` | 从其他字段计算得出 | ✅ 需附公式 |
+| `cached` | 从缓存读取（有 TTL） | ⚠️ 需显示 TTL |
+| `test` | 模拟/测试数据 | ⚠️ 必须标注 |
+| `fallback` | API 失败降级数据 | ⚠️ 需含 error |
+| `unknown` | 来源未验证 | ❌ 不允许 |
+
+**`source: unknown` 不允许到达用户。必须立即验证或标记为错误。**
+
+---
+
+## 2. Validate Before Assume
+
+**不要假设"差不多就行"。每个字段都必须验证合理性。**
+
+### 合理性边界
+
+```
+price         > 0                   # 任何 <= 0 是错误的
+OI            >= 0                  # 可以为 0，不能为负
+volatility    通常 < 10%/小时        # 超出需警告
+basis         正常 ±5%               # 超出必有警告
+funding_rate  正常 ±1%              # 超出必有警告
+```
+
+**任何不应为零的字段变为零时 → 立即停止并调查。**
+
+### 三阶段验证流程
+
+```
+阶段 1: 获取后
+├── 字段是否为空 (null/None)?
+├── 字段是否为零 (当不应该为零时)?
+├── 字段是否在合理范围内?
+└── API 连接是否成功?
+
+阶段 2: 计算后
+├── 计算结果是否为空?
+├── 计算结果是否在预期范围内?
+└── 计算结果为 0 时 → 立即检查
+
+阶段 3: 展示前
+├── 是否有 source 标签?
+├── 用户能识别这是真实数据还是测试数据吗?
+└── 是否有过期/异常提示?
+```
+
+---
+
+## 3. Isolate Test Data
+
+**测试数据必须与真实数据物理分离。混合它们是严重 bug。**
+
+### 存储隔离
+
+```python
+# ❌ 错误
+signal_history.append(Signal(...))  # test 和 live 混在一起
+
+# ✅ 正确
+if is_test_data:
+    test_signals.append(Signal(...))  # 独立存储
+else:
+    signal_history.append(Signal(...))
+```
+
+### 测试数据必须包含
+
+```json
+{
+    "symbol": "BTCUSDT",
+    "price": 50000.0,
+    "source": "test",
+    "test_reason": "demonstrate OI increase triggering logic",
+    "generated_at": "2024-01-01T00:00:00Z",
+    "expires_at": "2024-01-01T00:05:00Z"
+}
+```
+
+### 禁止事项
+
+| 禁止 | 正确做法 |
+|------|----------|
+| `random.uniform()` 填充真实字段 | 用真实数据，或标记 `source: test` |
+| 测试数据存入 live storage | 存入独立表/文件/前缀 |
+| 硬编码不存在的 symbol | 只用真实存在于数据源的符号 |
+
+---
+
+## 4. Verify Calculated Results
+
+**每个计算结果在被信任前必须验证合理性。**
+
+### 计算验证步骤
+
+```
+1. 写出完整公式
+   basis = (mark_price - index_price) / index_price * 100
+
+2. 验证边界情况
+   - index_price = 0? → 除零错误
+   - mark_price = index_price? → basis = 0，这是期望吗？
+
+3. 与源头对比
+   diff_pct = abs(my_result - source_result) / source_result
+   if diff_pct > 0.01: alert()
+```
+
+### 零值必须立即检查
+
+> "basis = 0 被接受了数月"
+
+**任何计算结果为 0 时，立即触发检查流程。**
+
+---
+
+## 快速自检清单
+
+完成数据任务前：
+
+- [ ] 每个字段有 `source` 声明？
+- [ ] 有边界检查？超出时如何处理？
+- [ ] 任何非零字段变成 0？立即检查了？
+- [ ] 测试数据与真实数据隔离？
+- [ ] 用户能识别数据质量？
+- [ ] 计算结果与源头 API 验证过？
+
+**任何"否"或"不知道" → 停止。先解决这个问题。**
+
+---
+
+## 错误处理层级
+
+数据不可用时：
+
+1. **返回 `source: unknown`** — 明确标记，不猜测
+2. **返回 `source: fallback`** — 包含错误详情，字段设为 `null`
+3. **抛出异常** — 关键数据无法降级时
+4. **绝不** 静默填充 `0`、`""` 或随机值
+
+---
+
+## Karpathy 原则对照
+
+| Karpathy 原则 | 数据防御中的应用 |
+|---------------|-----------------|
+| **Think Before Coding** | 触碰数据前，先声明 source。不知道则问。 |
+| **Simplicity First** | 不预留 speculative 数据字段。只做任务所需的。 |
+| **Surgical Changes** | 不将测试数据混入 live 存储。只改必须改的。 |
+| **Goal-Driven Execution** | 定义可验证的成功标准："数据与源头 API 差异 < 1%" |
